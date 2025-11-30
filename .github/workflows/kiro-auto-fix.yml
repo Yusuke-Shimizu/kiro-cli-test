@@ -1,0 +1,139 @@
+name: Kiro CLI Auto Fix
+
+on:
+  issues:
+    types: [opened, labeled]
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  auto-fix:
+    # ラベル "kiro-fix" が付いているか、新規作成されたissueに対して実行
+    if: |
+      (github.event.action == 'labeled' && github.event.label.name == 'kiro-fix') ||
+      (github.event.action == 'opened' && contains(github.event.issue.labels.*.name, 'kiro-fix'))
+    
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      
+      - name: Install Kiro CLI
+        run: |
+          curl -fsSL https://cli.kiro.dev/install | bash
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+      
+      - name: Configure Git
+        run: |
+          git config --global user.name "kiro-bot[bot]"
+          git config --global user.email "kiro-bot[bot]@users.noreply.github.com"
+      
+      - name: Create branch for fix
+        id: branch
+        run: |
+          BRANCH_NAME="kiro-fix/issue-${{ github.event.issue.number }}"
+          echo "branch_name=$BRANCH_NAME" >> $GITHUB_OUTPUT
+          git checkout -b "$BRANCH_NAME"
+      
+      - name: Run Kiro CLI to fix issue
+        env:
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          # Issueの内容をファイルに保存
+          cat > /tmp/issue_context.txt << 'EOF'
+          Issue #${{ github.event.issue.number }}: ${{ github.event.issue.title }}
+          
+          ${{ github.event.issue.body }}
+          EOF
+          
+          # Kiro CLIを使用して修正を実行
+          # 注: 実際の認証設定が必要です
+          kiro-cli chat --non-interactive << 'PROMPT'
+          以下のGitHub Issueの内容を読んで、必要な修正を行ってください：
+          
+          $(cat /tmp/issue_context.txt)
+          
+          修正が完了したら、変更をコミットしてください。
+          PROMPT
+      
+      - name: Commit changes
+        id: commit
+        run: |
+          if [[ -n $(git status --porcelain) ]]; then
+            git add .
+            git commit -m "fix: resolve issue #${{ github.event.issue.number }}
+            
+            Automated fix by Kiro CLI for:
+            ${{ github.event.issue.title }}"
+            git push origin "${{ steps.branch.outputs.branch_name }}"
+            echo "has_changes=true" >> $GITHUB_OUTPUT
+          else
+            echo "has_changes=false" >> $GITHUB_OUTPUT
+            echo "No changes were made by Kiro CLI"
+          fi
+      
+      - name: Create Pull Request
+        if: steps.commit.outputs.has_changes == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { data: pr } = await github.rest.pulls.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `🤖 Fix: ${context.payload.issue.title}`,
+              head: '${{ steps.branch.outputs.branch_name }}',
+              base: 'main',
+              body: `## 自動修正 by Kiro CLI
+              
+              このPRは [Issue #${{ github.event.issue.number }}](${{ github.event.issue.html_url }}) に対してKiro CLIが自動的に生成した修正です。
+              
+              ### Issue内容
+              ${{ github.event.issue.title }}
+              
+              ### 変更内容
+              Kiro CLIが以下の修正を実行しました：
+              - Issue内容を分析
+              - 必要なコード変更を実施
+              - 自動コミット
+              
+              ### レビューのお願い
+              この自動修正の内容を確認し、問題がなければマージしてください。
+              
+              Closes #${{ github.event.issue.number }}`
+            });
+            
+            // PRにラベルを追加
+            await github.rest.issues.addLabels({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pr.number,
+              labels: ['automated', 'kiro-cli']
+            });
+            
+            // 元のIssueにコメント
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.payload.issue.number,
+              body: `🤖 Kiro CLIが自動修正を実行しました！\n\nPR: #${pr.number}`
+            });
+      
+      - name: Comment on failure
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.payload.issue.number,
+              body: `❌ Kiro CLIによる自動修正に失敗しました。\n\n詳細は[ワークフローログ](${context.payload.repository.html_url}/actions/runs/${context.runId})を確認してください。`
+            });

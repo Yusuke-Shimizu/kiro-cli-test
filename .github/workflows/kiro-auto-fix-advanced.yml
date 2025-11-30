@@ -1,0 +1,258 @@
+name: Kiro CLI Auto Fix (Advanced)
+
+on:
+  issues:
+    types: [opened, labeled]
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  auto-fix:
+    if: |
+      (github.event.action == 'labeled' && github.event.label.name == 'kiro-fix') ||
+      (github.event.action == 'opened' && contains(github.event.issue.labels.*.name, 'kiro-fix'))
+    
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      
+      - name: Install Kiro CLI
+        run: |
+          curl -fsSL https://cli.kiro.dev/install | bash
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+      
+      # Kiro CLIの認証設定（環境に応じて調整が必要）
+      - name: Setup Kiro CLI Authentication
+        env:
+          KIRO_AUTH_TOKEN: ${{ secrets.KIRO_AUTH_TOKEN }}
+        run: |
+          # 認証トークンが設定されている場合の処理
+          if [ -n "$KIRO_AUTH_TOKEN" ]; then
+            echo "Setting up Kiro CLI authentication..."
+            # 実際の認証方法に応じて調整してください
+            # 例: kiro-cli login --token "$KIRO_AUTH_TOKEN"
+          fi
+      
+      - name: Configure Git
+        run: |
+          git config --global user.name "kiro-bot[bot]"
+          git config --global user.email "kiro-bot[bot]@users.noreply.github.com"
+      
+      - name: Analyze Issue and Determine Agent
+        id: analyze
+        env:
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+        run: |
+          # Issueのラベルに基づいてエージェントを選択
+          AGENT="kiro_default"
+          
+          if echo "${{ join(github.event.issue.labels.*.name, ',') }}" | grep -q "backend"; then
+            AGENT="backend-specialist"
+          elif echo "${{ join(github.event.issue.labels.*.name, ',') }}" | grep -q "frontend"; then
+            AGENT="frontend-specialist"
+          fi
+          
+          echo "agent=$AGENT" >> $GITHUB_OUTPUT
+          echo "Using agent: $AGENT"
+      
+      - name: Create branch for fix
+        id: branch
+        run: |
+          BRANCH_NAME="kiro-fix/issue-${{ github.event.issue.number }}"
+          echo "branch_name=$BRANCH_NAME" >> $GITHUB_OUTPUT
+          git checkout -b "$BRANCH_NAME"
+      
+      - name: Create Kiro context file
+        run: |
+          mkdir -p .kiro/context
+          cat > .kiro/context/issue-${{ github.event.issue.number }}.md << 'EOF'
+          # GitHub Issue #${{ github.event.issue.number }}
+          
+          ## タイトル
+          ${{ github.event.issue.title }}
+          
+          ## 説明
+          ${{ github.event.issue.body }}
+          
+          ## 指示
+          上記のIssueを解決するために必要な変更を実施してください。
+          - コードの品質を保つこと
+          - 適切なエラーハンドリングを含めること
+          - 既存のコードスタイルに従うこと
+          EOF
+      
+      - name: Run Kiro CLI with custom agent
+        id: kiro_fix
+        continue-on-error: true
+        run: |
+          # カスタムエージェントを使用してKiro CLIを実行
+          kiro-cli --agent "${{ steps.analyze.outputs.agent }}" chat --non-interactive << 'PROMPT' || true
+          .kiro/context/issue-${{ github.event.issue.number }}.md ファイルの内容を読んで、
+          GitHub Issueで報告された問題を解決してください。
+          
+          必要なファイルを特定し、適切な修正を行ってください。
+          変更が完了したら、その内容を簡潔に説明してください。
+          PROMPT
+          
+          # 実行結果を記録
+          if [ $? -eq 0 ]; then
+            echo "success=true" >> $GITHUB_OUTPUT
+          else
+            echo "success=false" >> $GITHUB_OUTPUT
+          fi
+      
+      - name: Run tests if available
+        id: tests
+        continue-on-error: true
+        run: |
+          # package.jsonが存在する場合、テストを実行
+          if [ -f "package.json" ]; then
+            if grep -q '"test"' package.json; then
+              npm install
+              npm test || echo "Tests failed but continuing..."
+            fi
+          fi
+          
+          # Pythonプロジェクトの場合
+          if [ -f "requirements.txt" ] || [ -f "pyproject.toml" ]; then
+            if [ -f "pytest.ini" ] || [ -f "tests/" ]; then
+              pip install pytest || true
+              pytest || echo "Tests failed but continuing..."
+            fi
+          fi
+      
+      - name: Commit changes
+        id: commit
+        run: |
+          if [[ -n $(git status --porcelain) ]]; then
+            git add .
+            
+            # コミットメッセージを生成
+            COMMIT_MSG="fix: resolve issue #${{ github.event.issue.number }}
+
+Automated fix by Kiro CLI for:
+${{ github.event.issue.title }}
+
+Agent used: ${{ steps.analyze.outputs.agent }}
+Issue: ${{ github.event.issue.html_url }}"
+            
+            git commit -m "$COMMIT_MSG"
+            git push origin "${{ steps.branch.outputs.branch_name }}"
+            echo "has_changes=true" >> $GITHUB_OUTPUT
+            
+            # 変更されたファイルのリストを取得
+            CHANGED_FILES=$(git diff --name-only HEAD~1)
+            echo "changed_files<<EOF" >> $GITHUB_OUTPUT
+            echo "$CHANGED_FILES" >> $GITHUB_OUTPUT
+            echo "EOF" >> $GITHUB_OUTPUT
+          else
+            echo "has_changes=false" >> $GITHUB_OUTPUT
+            echo "No changes were made by Kiro CLI"
+          fi
+      
+      - name: Create Pull Request
+        if: steps.commit.outputs.has_changes == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const changedFiles = `${{ steps.commit.outputs.changed_files }}`.split('\n').filter(f => f);
+            const fileList = changedFiles.map(f => `- \`${f}\``).join('\n');
+            
+            const { data: pr } = await github.rest.pulls.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `🤖 Fix: ${context.payload.issue.title}`,
+              head: '${{ steps.branch.outputs.branch_name }}',
+              base: context.payload.repository.default_branch,
+              body: `## 🤖 自動修正 by Kiro CLI
+              
+              このPRは [Issue #${{ github.event.issue.number }}](${{ github.event.issue.html_url }}) に対してKiro CLIが自動的に生成した修正です。
+              
+              ### 📋 Issue内容
+              **${{ github.event.issue.title }}**
+              
+              ### 🔧 使用したエージェント
+              \`${{ steps.analyze.outputs.agent }}\`
+              
+              ### 📝 変更されたファイル
+              ${fileList}
+              
+              ### ✅ 次のステップ
+              1. コードレビューを実施してください
+              2. テストが通ることを確認してください
+              3. 問題がなければマージしてください
+              
+              ### ⚠️ 注意事項
+              - この修正は自動生成されたものです
+              - 必ず内容を確認してからマージしてください
+              - 追加の修正が必要な場合は、このブランチに直接コミットできます
+              
+              Closes #${{ github.event.issue.number }}`
+            });
+            
+            // PRにラベルを追加
+            await github.rest.issues.addLabels({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pr.number,
+              labels: ['automated', 'kiro-cli', 'needs-review']
+            });
+            
+            // 元のIssueにコメント
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.payload.issue.number,
+              body: `🤖 Kiro CLIが自動修正を実行しました！
+
+**Pull Request:** #${pr.number}
+**エージェント:** \`${{ steps.analyze.outputs.agent }}\`
+**変更ファイル数:** ${changedFiles.length}
+
+レビューをお願いします！`
+            });
+            
+            return pr.number;
+      
+      - name: Comment on no changes
+        if: steps.commit.outputs.has_changes == 'false'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.payload.issue.number,
+              body: `ℹ️ Kiro CLIを実行しましたが、変更は生成されませんでした。
+
+以下の理由が考えられます：
+- Issueの内容が不明確
+- 修正が不要
+- Kiro CLIが適切な修正方法を判断できなかった
+
+Issueの内容を見直すか、手動での対応を検討してください。`
+            });
+      
+      - name: Comment on failure
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.payload.issue.number,
+              body: `❌ Kiro CLIによる自動修正に失敗しました。
+
+**ワークフローログ:** [こちら](${context.payload.repository.html_url}/actions/runs/${context.runId})
+
+手動での対応が必要です。`
+            });
